@@ -3,21 +3,23 @@ import {
   TaxRateOption,
   DeductionBreakdown,
   getRankSalaryRate,
-  calculateLeaveDeduction,
   calculateExtraDutyPay,
   calculateDeductions,
 } from "./salaryData";
+import { isWeekendOrHoliday } from "./holidayUtils";
 
 export interface ScheduleItem {
   id?: string;
   date: string; // YYYY-MM-DD 또는 YYYY-M-D
   content: string;
+  userId?: string;
 }
 
 export interface LeaveCounts {
   당번연가: number;
   야간연가: number;
   주간연가: number;
+  육아시간: number;
 }
 
 export interface ExtraDutyCounts {
@@ -38,13 +40,16 @@ export interface SalaryCalculationResult {
   hourlyOvertime: number; // 시간외수당 단가
   hourlyNight: number; // 야간수당 단가
   dailyHoliday: number; // 휴일수당 단가
-  weekdayDutyCount: number; // 평일 당번 횟수
-  holidayDutyCount: number; // 휴일/주말 당번 횟수
-  totalDutyCount: number; // 총 당번 횟수
-  totalDutyHours: number; // 총 당번 시수 (N회 × 24h)
+  weekdayDutyCount: number; // 스케줄 상 평일 당번 횟수
+  holidayDutyCount: number; // 스케줄 상 휴일/주말/대체공휴일 당번 횟수
+  effectiveHolidayDutyCount: number; // 실제 근무한 휴일 당번 횟수 (휴일연가 차감 반영)
+  totalDutyCount: number; // 스케줄 상 총 당번 횟수
+  effectiveDutyCount: number; // 실제 근무 당번 횟수 (총당번 - 당번연가)
+  totalDutyHours: number; // 실제 근무 당번 시수 (N회 × 24h)
   regularWorkHours: number; // 봉급에 포함된 월 정규근무시간 (166h)
-  overtimeHours: number; // 시간외 인정시간 (총당번시수 - 166h)
-  nightHours: number; // 야간수당 인정시간 (당번횟수 × 8h)
+  partialLeaveHours: number; // 주간/야간연가/육아시간 차감 시수
+  overtimeHours: number; // 시간외 인정시간 (실제당번시수 - 166h - 부분연가시수)
+  nightHours: number; // 야간수당 인정시간 (실제당번횟수 × 8h)
   overtimePay: number; // 시간외수당 금액 (원)
   nightPay: number; // 야간수당 금액 (원)
   holidayDutyPay: number; // 휴일수당 금액 (원)
@@ -71,14 +76,6 @@ export function getDutyLabel(date: Date, dutyStartDate: Date): "당번" | "비�
   const diff = Math.floor((target.getTime() - start.getTime()) / (1000 * 60 * 60 * 24));
   const index = ((diff % 3) + 3) % 3;
   return index === 0 ? "당번" : "비번";
-}
-
-/**
- * 주말(토/일) 여부 확인
- */
-export function isWeekend(date: Date): boolean {
-  const day = date.getDay();
-  return day === 0 || day === 6;
 }
 
 /**
@@ -138,32 +135,63 @@ export function calculateMonthlySalary({
   const daysInWorkMonth = new Date(workYear, workMonth, 0).getDate();
   let weekdayDutyCount = 0;
   let holidayDutyCount = 0;
+  let autoHolidayLeaveCount = 0;
 
-  const autoLeaveCounts: LeaveCounts = { 당번연가: 0, 야간연가: 0, 주간연가: 0 };
+  const autoLeaveCounts: LeaveCounts = { 당번연가: 0, 야간연가: 0, 주간연가: 0, 육아시간: 0 };
   const autoExtraDutyCounts: ExtraDutyCounts = { 당번대기: 0, 야간대기: 0, 주간대기: 0 };
 
   for (let day = 1; day <= daysInWorkMonth; day++) {
     const date = new Date(workYear, workMonth - 1, day);
     const { std, old } = formatDateFormats(date);
     const label = getDutyLabel(date, dutyStartDate);
+    const isHol = isWeekendOrHoliday(date); // 주말 및 대체공휴일/국경일 포함 검증
 
     if (label === "당번") {
-      if (isWeekend(date)) {
+      if (isHol) {
         holidayDutyCount++;
       } else {
         weekdayDutyCount++;
       }
     }
 
-    // 2. 일정 감지
+    // 2. 일정 감지 (bak 작성자 전용 일정만 스캔, 배우자 yong 일정 제외)
     const daySchedules = schedules.filter((s) => s.date === std || s.date === old);
     for (const sched of daySchedules) {
       const text = sched.content.trim();
+      const schedUser = sched.userId;
 
-      // 연가 키워드 감지
-      if (text.includes("당번연가") || text.includes("연가(당번)")) autoLeaveCounts.당번연가++;
-      else if (text.includes("야간연가") || text.includes("연가(야간)")) autoLeaveCounts.야간연가++;
-      else if (text.includes("주간연가") || text.includes("연가(주간)")) autoLeaveCounts.주간연가++;
+      // 배우자(yong) 전용 일정은 명시적으로 제외
+      if (schedUser === "yong" || (text.includes("(yong)") && !text.includes("(bak)"))) {
+        continue;
+      }
+
+      // bak 작성 일정이거나 본인 연관 일정일 때만 감지
+      const isBakSchedule =
+        schedUser === "bak" ||
+        text.includes("(bak)") ||
+        (!text.includes("(yong)") && (schedUser === undefined || schedUser === null));
+
+      if (!isBakSchedule) continue;
+
+      // 연가 키워드 감지 (주간연가 + 건강검진 / 검진 / 공가 / 육아시간 추가)
+      if (text.includes("당번연가") || text.includes("연가(당번)")) {
+        autoLeaveCounts.당번연가++;
+        if (label === "당번" && isHol) {
+          autoHolidayLeaveCount++;
+        }
+      } else if (text.includes("야간연가") || text.includes("연가(야간)")) {
+        autoLeaveCounts.야간연가++;
+      } else if (text.includes("육아시간")) {
+        autoLeaveCounts.육아시간++;
+      } else if (
+        text.includes("주간연가") ||
+        text.includes("연가(주간)") ||
+        text.includes("건강검진") ||
+        text.includes("검진") ||
+        text.includes("공가")
+      ) {
+        autoLeaveCounts.주간연가++;
+      }
 
       // 대기/희망근무 키워드 감지
       if (text.includes("당번대기") || text.includes("대기(당번)") || text.includes("희망(당번)")) autoExtraDutyCounts.당번대기++;
@@ -177,37 +205,39 @@ export function calculateMonthlySalary({
   const extraDutyCounts = manualExtraDutyCounts || autoExtraDutyCounts;
 
   // 3. 3조 1교대(당비비) 초과근무 수당 산출
-  // 월 정규근무시간(기본급으로 커버되는 기준시간): 약 166시간
   const totalDutyCount = weekdayDutyCount + holidayDutyCount;
-  const totalDutyHours = totalDutyCount * 24;
+
+  // 실제 근무한 당번 횟수 = 스케줄상 총 당번 횟수 - 당번연가 횟수
+  const effectiveDutyCount = Math.max(0, totalDutyCount - leaveCounts.당번연가);
+  const actualWorkedDutyHours = effectiveDutyCount * 24;
   const regularWorkHours = 166;
 
-  // 시간외 인정시간 = 총 당번 시수 (N회 × 24h) - 정규근무시간 (166h)
-  const overtimeHours = Math.max(0, totalDutyHours - regularWorkHours);
+  // 주간연가/야간연가(건강검진, 공가 등 12h) + 육아시간(1회당 2시간) 사용으로 인한 차감 시수
+  const partialLeaveHours = leaveCounts.주간연가 * 12 + leaveCounts.야간연가 * 12 + (leaveCounts.육아시간 || 0) * 2;
+
+  // 시간외 인정시간 = 실제 근무 당번 시수(N회 × 24h) - 정규근무시간(166h) - 부분연가 차감 시수
+  const baseOvertimeHours = Math.max(0, actualWorkedDutyHours - regularWorkHours);
+  const overtimeHours = Math.max(0, baseOvertimeHours - partialLeaveHours);
   const overtimePay = overtimeHours * rate.hourlyOvertime;
 
-  // 야간수당 인정시간 = 당번 횟수 × 8h (22:00 ~ 06:00)
-  const nightHours = totalDutyCount * 8;
+  // 야간수당 인정시간 = 실제 근무 당번 횟수 × 8h (22:00 ~ 06:00)
+  const nightHours = effectiveDutyCount * 8;
   const nightPay = nightHours * rate.hourlyNight;
 
-  // 휴일수당 인정일수 = 휴일/주말 당번 횟수
-  const holidayDutyPay = holidayDutyCount * rate.dailyHoliday;
+  // 실제 근무 휴일 당번 횟수 = 스케줄상 휴일당번 횟수 - 휴일 당번연가 횟수
+  const effectiveHolidayDutyCount = Math.max(0, holidayDutyCount - autoHolidayLeaveCount);
+  const holidayDutyPay = effectiveHolidayDutyCount * rate.dailyHoliday;
 
   // 당번 초과근무 수당 총액 = 시간외수당 + 야간수당 + 휴일수당
   const totalDutyPay = overtimePay + nightPay + holidayDutyPay;
-
-  const leaveDeductionTotal =
-    leaveCounts.당번연가 * calculateLeaveDeduction(rate, "당번연가") +
-    leaveCounts.야간연가 * calculateLeaveDeduction(rate, "야간연가") +
-    leaveCounts.주간연가 * calculateLeaveDeduction(rate, "주간연가");
 
   const extraDutyPayTotal =
     extraDutyCounts.당번대기 * calculateExtraDutyPay(rate, "당번대기") +
     extraDutyCounts.야간대기 * calculateExtraDutyPay(rate, "야간대기") +
     extraDutyCounts.주간대기 * calculateExtraDutyPay(rate, "주간대기");
 
-  // 세전 보수 총계 = 봉급 + 당번초과수당 + 대기수당 - 연가차감액 + 기타고정수당
-  const grossTotalSalary = rate.baseSalary + totalDutyPay + extraDutyPayTotal - leaveDeductionTotal + fixedAllowance;
+  // 세전 보수 총계 = 봉급 + 당번초과수당 + 대기수당 + 기타고정수당
+  const grossTotalSalary = rate.baseSalary + totalDutyPay + extraDutyPayTotal + fixedAllowance;
 
   // 4. 공제 항목 및 실수령액 산출
   const deductions = calculateDeductions({
@@ -232,9 +262,12 @@ export function calculateMonthlySalary({
     dailyHoliday: rate.dailyHoliday,
     weekdayDutyCount,
     holidayDutyCount,
+    effectiveHolidayDutyCount,
     totalDutyCount,
-    totalDutyHours,
+    effectiveDutyCount,
+    totalDutyHours: actualWorkedDutyHours,
     regularWorkHours,
+    partialLeaveHours,
     overtimeHours,
     nightHours,
     overtimePay,
@@ -242,7 +275,7 @@ export function calculateMonthlySalary({
     holidayDutyPay,
     totalDutyPay,
     leaveCounts,
-    leaveDeductionTotal,
+    leaveDeductionTotal: 0,
     extraDutyCounts,
     extraDutyPayTotal,
     fixedAllowance,
